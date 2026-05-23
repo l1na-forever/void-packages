@@ -1,0 +1,25 @@
+From 4ac27e697bb6b682d0dd9532b05f3d602278b6c1 Mon Sep 17 00:00:00 2001
+From: Lina <61861965+l1na-forever@users.noreply.github.com>
+Date: Sat, 24 Aug 2024 00:10:52 -0700
+Subject: [PATCH] fix strlcpy
+
+---
+ include/meson.build | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/include/meson.build b/include/meson.build
+index b83df52..25230e8 100644
+--- a/include/meson.build
++++ b/include/meson.build
+@@ -162,7 +162,7 @@ conf_data.set('HAVE_SIGPROCMASK', cc.has_function('sigprocmask') ? '1' : false)
+ conf_data.set('HAVE_STRCASECMP', cc.has_function('strcasecmp') ? '1' : false)
+ conf_data.set('HAVE_STRCASESTR', cc.has_function('strcasestr') ? '1' : false)
+ conf_data.set('HAVE_STRLCAT', cc.has_function('strlcat', dependencies: libbsd_dep) ? '1' : false)
+-conf_data.set('HAVE_STRLCPY', cc.has_function('strlcpy', dependencies: libbsd_dep) ? '1' : false)
++conf_data.set('HAVE_STRLCPY', false)
+ conf_data.set('HAVE_STRNCASECMP', cc.has_function('strncasecmp') ? '1' : false)
+ conf_data.set('HAVE_STRNDUP', cc.has_function('strndup') and cc.has_header_symbol('string.h', 'strndup') ? '1' : false)
+ conf_data.set('HAVE_TIMINGSAFE_MEMCMP', cc.has_function('timingsafe_memcmp') ? '1' : false)
+-- 
+2.46.0
+

@@ -1,0 +1,370 @@
+diff --git a/hw/xwayland/xwayland-output.c b/hw/xwayland/xwayland-output.c
+index e5e61006d..86b8cdcc3 100644
+--- a/hw/xwayland/xwayland-output.c
++++ b/hw/xwayland/xwayland-output.c
+@@ -186,6 +186,14 @@ update_backing_pixmaps(struct xwl_screen *xwl_screen, int width, int height)
+ static void
+ update_screen_size(struct xwl_screen *xwl_screen, int width, int height)
+ {
++    /* output_get_new_size sums up output positions and dimensions in the
++     * compositor's logical (unscaled) coordinate space. The X11 screen we
++     * present to clients is sized in scaled (physical) pixels so that X11
++     * apps render at HiDPI resolution.
++     */
++    width *= xwl_screen->global_surface_scale;
++    height *= xwl_screen->global_surface_scale;
++
+     if (xwl_screen_get_width(xwl_screen) != width)
+         xwl_screen->width = width;
+ 
+@@ -631,12 +639,48 @@ apply_output_change(struct xwl_output *xwl_output)
+     struct xwl_output *it;
+     int mode_width, mode_height, count;
+     int width = 0, height = 0, has_this_output = 0;
++    int scale;
+     RRModePtr *randr_modes;
+ 
+     /* Clear out the "done" received flags */
+     xwl_output->wl_output_done = FALSE;
+     xwl_output->xdg_output_done = FALSE;
+ 
++    /* Make sure the output is in the screen's output_list before recomputing
++     * the global surface scale below; otherwise a newly-arrived output would
++     * not count toward the max-scale calculation. In pristine upstream this
++     * append happens later inside the `if (!has_this_output)` block, but the
++     * rootless scaling path needs the output visible to xwl_screen_max_output_scale().
++     */
++    xorg_list_for_each_entry(it, &xwl_screen->output_list, link) {
++        if (it == xwl_output) {
++            has_this_output = 1;
++            break;
++        }
++    }
++    if (!has_this_output) {
++        xorg_list_append(&xwl_output->link, &xwl_screen->output_list);
++        --xwl_screen->expecting_event;
++    }
++
++    /* In rootless mode, derive the global scale from the union of advertised
++     * wl_outputs. This is the integer-scale path that lets X11 clients render
++     * at HiDPI without any compositor-side cooperation.
++     *
++     * Rootful is driven separately by xwl_window_update_surface_scale via the
++     * fractional-scale protocol path and is left alone here. When rootless
++     * scale changes, per-window scaling propagates lazily — each window picks
++     * it up on its next commit via xwl_window_apply_rootless_scale(). We
++     * cannot call wl_surface_set_buffer_scale() across windows here because
++     * client buffers may have arbitrary dimensions (e.g., Steam menu popups
++     * at 553x331) not divisible by the scale, which would raise the
++     * "buffer not divisible" protocol error.
++     */
++    if (xwl_screen->rootless)
++        xwl_screen_update_global_surface_scale(xwl_screen);
++
++    scale = xwl_screen->rootless ? xwl_screen->global_surface_scale : 1;
++
+     /* When we have received an xdg-output for the mode size we might need to
+      * rotate back the stored logical size it provided.
+      */
+@@ -649,11 +693,17 @@ apply_output_change(struct xwl_output *xwl_output)
+         mode_height = xwl_output->width;
+     }
+     if (xwl_output->randr_output) {
+-        /* Build a fresh modes array using the current refresh rate */
+-        randr_modes = output_get_rr_modes(xwl_output, mode_width, mode_height, &count);
++        /* Build a fresh modes array using the current refresh rate.
++         * In rootless mode, modes and CRTC positions are reported to X11
++         * clients in scaled (physical) pixels; in rootful mode scale==1.
++         */
++        randr_modes = output_get_rr_modes(xwl_output,
++                                          mode_width * scale,
++                                          mode_height * scale,
++                                          &count);
+         RROutputSetModes(xwl_output->randr_output, randr_modes, count, 1);
+         RRCrtcNotify(xwl_output->randr_crtc, randr_modes[0],
+-                     xwl_output->x, xwl_output->y,
++                     xwl_output->x * scale, xwl_output->y * scale,
+                      xwl_output->rotation, NULL, 1, &xwl_output->randr_output);
+         /* RROutputSetModes takes ownership of the passed in modes, so we only
+          * have to free the pointer array.
+@@ -661,26 +711,13 @@ apply_output_change(struct xwl_output *xwl_output)
+         free(randr_modes);
+     }
+ 
++    /* Sum logical-space bounds across all outputs; update_screen_size()
++     * multiplies the result by global_surface_scale internally.
++     */
+     xorg_list_for_each_entry(it, &xwl_screen->output_list, link) {
+-        /* output done event is sent even when some property
+-         * of output is changed. That means that we may already
+-         * have this output. If it is true, we must not add it
+-         * into the output_list otherwise we'll corrupt it */
+-        if (it == xwl_output)
+-            has_this_output = 1;
+-
+         output_get_new_size(it, &width, &height);
+     }
+ 
+-    if (!has_this_output) {
+-        xorg_list_append(&xwl_output->link, &xwl_screen->output_list);
+-
+-        /* we did not check this output for new screen size, do it now */
+-        output_get_new_size(xwl_output, &width, &height);
+-
+-	--xwl_screen->expecting_event;
+-    }
+-
+     if (xwl_screen->fixed_output == NULL)
+         update_screen_size(xwl_screen, width, height);
+     else
+diff --git a/hw/xwayland/xwayland-present.c b/hw/xwayland/xwayland-present.c
+index 7b9a4ac32..7629cc1f1 100644
+--- a/hw/xwayland/xwayland-present.c
++++ b/hw/xwayland/xwayland-present.c
+@@ -915,6 +915,7 @@ xwl_present_flip(present_vblank_ptr vblank, RegionPtr damage)
+ 
+     /* We can flip directly to the main surface (full screen window without clips) */
+     wl_surface_attach(xwl_window->surface, buffer, 0, 0);
++    xwl_window_apply_rootless_scale(xwl_window, pixmap);
+ 
+     if (xorg_list_is_empty(&xwl_present_window->frame_callback_list)) {
+         xorg_list_add(&xwl_present_window->frame_callback_list,
+diff --git a/hw/xwayland/xwayland-screen.c b/hw/xwayland/xwayland-screen.c
+index 7ab9174ec..b95d86314 100644
+--- a/hw/xwayland/xwayland-screen.c
++++ b/hw/xwayland/xwayland-screen.c
+@@ -819,35 +819,60 @@ xwl_screen_should_use_fractional_scale(struct xwl_screen *xwl_screen)
+     return xwl_screen->hidpi;
+ }
+ 
++int
++xwl_screen_max_output_scale(struct xwl_screen *xwl_screen)
++{
++    struct xwl_output *xwl_output;
++    int scale = 1;
++
++    xorg_list_for_each_entry(xwl_output, &xwl_screen->output_list, link) {
++        if (xwl_output->scale > scale)
++            scale = xwl_output->scale;
++    }
++
++    return scale;
++}
++
+ Bool
+ xwl_screen_update_global_surface_scale(struct xwl_screen *xwl_screen)
+ {
+     ScreenPtr screen = xwl_screen->screen;
+     struct xwl_window *xwl_window;
+-    int32_t old_scale;
++    int32_t old_scale, new_scale;
+ 
+     if (xwl_screen_should_use_fractional_scale(xwl_screen))
+         return FALSE;
+ 
+-    if (xwl_screen->rootless)
+-        return FALSE;
++    old_scale = xwl_screen->global_surface_scale;
+ 
+-    if (xwl_screen->fullscreen)
+-        return FALSE;
++    if (xwl_screen->force_scale > 0) {
++        new_scale = xwl_screen->force_scale;
++    } else if (xwl_screen->rootless) {
++        /* No fixed_output / root surface to query, so derive the scale from
++         * the union of advertised wl_outputs. This is what makes rootless
++         * Xwayland scale without any compositor-side cooperation: the scale
++         * arrives via the standard wl_output.scale event.
++         */
++        new_scale = xwl_screen_max_output_scale(xwl_screen);
++    } else {
++        /* Rootful: use the root toplevel's currently-occupied outputs. */
++        if (xwl_screen->fullscreen)
++            return FALSE;
+ 
+-    if (!xwl_screen->hidpi)
+-        return FALSE;
++        if (!xwl_screen->hidpi)
++            return FALSE;
+ 
+-    if (screen->root == NullWindow)
+-        return FALSE;
++        if (screen->root == NullWindow)
++            return FALSE;
+ 
+-    xwl_window = xwl_window_get(screen->root);
+-    if (!xwl_window)
+-        return FALSE;
++        xwl_window = xwl_window_get(screen->root);
++        if (!xwl_window)
++            return FALSE;
+ 
+-    old_scale = xwl_screen->global_surface_scale;
+-    xwl_screen->global_surface_scale = xwl_window_get_max_output_scale(xwl_window);
++        new_scale = xwl_window_get_max_output_scale(xwl_window);
++    }
+ 
++    xwl_screen->global_surface_scale = new_scale > 0 ? new_scale : 1;
+     return (xwl_screen->global_surface_scale != old_scale);
+ }
+ 
+@@ -967,6 +992,23 @@ xwl_screen_init(ScreenPtr pScreen, int argc, char **argv)
+         else if (strcmp(argv[i], "-hidpi") == 0) {
+             xwl_screen->hidpi = 1;
+         }
++        else if (strcmp(argv[i], "-scale") == 0) {
++            int s = atoi(argv[i + 1]);
++            if (s <= 0) {
++                ErrorF("invalid argument for -scale %s\n", argv[i + 1]);
++                return FALSE;
++            }
++            xwl_screen->force_scale = s;
++        }
++    }
++
++    if (xwl_screen->force_scale == 0) {
++        const char *env = getenv("XWAYLAND_FORCE_SCALE");
++        if (env && *env) {
++            int s = atoi(env);
++            if (s > 0)
++                xwl_screen->force_scale = s;
++        }
+     }
+ 
+     if (!xwl_screen->rootless) {
+@@ -1007,7 +1049,7 @@ xwl_screen_init(ScreenPtr pScreen, int argc, char **argv)
+     xorg_list_init(&xwl_screen->drm_leases);
+     xorg_list_init(&xwl_screen->pending_wl_surface_destroy);
+     xwl_screen->depth = 24;
+-    xwl_screen->global_surface_scale = 1;
++    xwl_screen->global_surface_scale = xwl_screen->force_scale > 0 ? xwl_screen->force_scale : 1;
+ 
+     if (!monitorResolution)
+         monitorResolution = DEFAULT_DPI;
+diff --git a/hw/xwayland/xwayland-screen.h b/hw/xwayland/xwayland-screen.h
+index 9751bd25d..0ae0fbd68 100644
+--- a/hw/xwayland/xwayland-screen.h
++++ b/hw/xwayland/xwayland-screen.h
+@@ -49,6 +49,7 @@ struct xwl_screen {
+     double height;
+     int depth;
+     int global_surface_scale;
++    int force_scale;
+     int output_name_serial;
+     ScreenPtr screen;
+     int wm_client_id;
+@@ -181,6 +182,7 @@ void xwl_surface_damage(struct xwl_screen *xwl_screen,
+ int xwl_screen_get_next_output_serial(struct xwl_screen * xwl_screen);
+ void xwl_screen_lost_focus(struct xwl_screen *xwl_screen);
+ Bool xwl_screen_update_global_surface_scale(struct xwl_screen *xwl_screen);
++int xwl_screen_max_output_scale(struct xwl_screen *xwl_screen);
+ Bool xwl_screen_should_use_fractional_scale(struct xwl_screen *xwl_screen);
+ 
+ #endif /* XWAYLAND_SCREEN_H */
+diff --git a/hw/xwayland/xwayland-window.c b/hw/xwayland/xwayland-window.c
+index bc8344135..d8a599ab8 100644
+--- a/hw/xwayland/xwayland-window.c
++++ b/hw/xwayland/xwayland-window.c
+@@ -2013,6 +2013,59 @@ xwl_destroy_window(WindowPtr window)
+     return ret;
+ }
+ 
++/* Rootless HiDPI integer scaling.
++ *
++ * In rootless mode, individual X11 client windows become Wayland surfaces
++ * with arbitrary buffer dimensions chosen by the client (e.g., Steam's CEF
++ * popups at 553x331). wl_surface_set_buffer_scale() requires the buffer to
++ * be a multiple of the scale or the compositor raises a protocol error and
++ * tears the connection down. To handle arbitrary dimensions we use
++ * wp_viewport, which decouples buffer size from logical surface size:
++ *   source     = full buffer in physical pixels
++ *   destination = logical surface = round_up(buffer / scale)
++ * This works for any buffer size at the cost of at most one logical pixel
++ * of sub-pixel stretching at the edges.
++ *
++ * Skipped when fractional scale is active (fractional path owns the
++ * viewport for itself), when no viewporter is available, or when scale is 1.
++ */
++void
++xwl_window_apply_rootless_scale(struct xwl_window *xwl_window, PixmapPtr pixmap)
++{
++    struct xwl_screen *xwl_screen = xwl_window->xwl_screen;
++    int scale = xwl_screen->global_surface_scale;
++    int buf_w, buf_h, dest_w, dest_h;
++
++    if (!xwl_screen->rootless)
++        return;
++    if (scale <= 1)
++        return;
++    if (!xwl_screen->viewporter)
++        return;
++    if (xwl_screen_should_use_fractional_scale(xwl_screen))
++        return;
++
++    buf_w = pixmap->drawable.width;
++    buf_h = pixmap->drawable.height;
++    if (buf_w <= 0 || buf_h <= 0)
++        return;
++
++    dest_w = (buf_w + scale - 1) / scale;
++    dest_h = (buf_h + scale - 1) / scale;
++
++    if (!xwl_window->viewport) {
++        xwl_window->viewport =
++            wp_viewporter_get_viewport(xwl_screen->viewporter,
++                                       xwl_window->surface);
++    }
++
++    wp_viewport_set_source(xwl_window->viewport,
++                           wl_fixed_from_int(0), wl_fixed_from_int(0),
++                           wl_fixed_from_int(buf_w),
++                           wl_fixed_from_int(buf_h));
++    wp_viewport_set_destination(xwl_window->viewport, dest_w, dest_h);
++}
++
+ static Bool
+ xwl_window_attach_buffer(struct xwl_window *xwl_window)
+ {
+@@ -2033,6 +2086,7 @@ xwl_window_attach_buffer(struct xwl_window *xwl_window)
+     }
+ 
+     wl_surface_attach(xwl_window->surface, buffer, 0, 0);
++    xwl_window_apply_rootless_scale(xwl_window, pixmap);
+ 
+     /* Arbitrary limit to try to avoid flooding the Wayland
+      * connection. If we flood it too much anyway, this could
+diff --git a/hw/xwayland/xwayland-window.h b/hw/xwayland/xwayland-window.h
+index ac3ce5034..20556863b 100644
+--- a/hw/xwayland/xwayland-window.h
++++ b/hw/xwayland/xwayland-window.h
+@@ -127,6 +127,7 @@ void xwl_window_update_surface_window(struct xwl_window *xwl_window);
+ void xwl_window_leave_output(struct xwl_window *xwl_window,
+                              struct xwl_output *xwl_output);
+ int xwl_window_get_max_output_scale(struct xwl_window *xwl_window);
++void xwl_window_apply_rootless_scale(struct xwl_window *xwl_window, PixmapPtr pixmap);
+ Bool xwl_realize_window(WindowPtr window);
+ Bool xwl_unrealize_window(WindowPtr window);
+ Bool xwl_change_window_attributes(WindowPtr window, unsigned long mask);
+diff --git a/hw/xwayland/xwayland.c b/hw/xwayland/xwayland.c
+index 81b8a7ec0..b597b0146 100644
+--- a/hw/xwayland/xwayland.c
++++ b/hw/xwayland/xwayland.c
+@@ -98,6 +98,7 @@ ddxUseMsg(void)
+     ErrorF("-fullscreen            run fullscreen when rootful\n");
+     ErrorF("-geometry WxH          set Xwayland window size when rootful\n");
+     ErrorF("-hidpi                 adjust to output scale when rootful\n");
++    ErrorF("-scale N               force a global integer surface scale N (rootless)\n");
+     ErrorF("-host-grab             disable host keyboard shortcuts when rootful\n");
+     ErrorF("-nokeymap              ignore keymap from the Wayland compositor\n");
+     ErrorF("-output                specify which output to use for fullscreen when rootful\n");
+@@ -273,6 +274,10 @@ ddxProcessArgument(int argc, char *argv[], int i)
+     else if (strcmp(argv[i], "-hidpi") == 0) {
+         return 1;
+     }
++    else if (strcmp(argv[i], "-scale") == 0) {
++        CHECK_FOR_REQUIRED_ARGUMENTS(1);
++        return 2;
++    }
+ 
+     return 0;
+ }
