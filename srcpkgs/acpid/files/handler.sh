@@ -74,9 +74,14 @@ case "$1" in
     button/lid)
         case "$3" in
             close)
-                # suspend-to-ram
-                logger "LID closed, suspending..."
-                zzz
+                # elogind suspends itself, honoring handle-lid-switch inhibitors
+                if pgrep -x elogind >/dev/null; then
+                    logger "LID closed, deferring to elogind"
+                else
+                    # suspend-to-ram
+                    logger "LID closed, suspending..."
+                    zzz
+                fi
                 ;;
             open)
                 logger "LID opened"
