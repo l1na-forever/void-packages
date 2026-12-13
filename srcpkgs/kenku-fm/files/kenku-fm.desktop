@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Kenku FM
+GenericName=Audio Sharing
+Comment=Online tabletop audio sharing for Discord
+Exec=kenku-fm
+Icon=kenku-fm
+Terminal=false
+Categories=AudioVideo;Audio;
+StartupWMClass=Kenku FM

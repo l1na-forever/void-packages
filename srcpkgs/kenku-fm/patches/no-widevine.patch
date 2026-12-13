@@ -1,0 +1,50 @@
+Widevine is only available in castlabs' Electron; stock Electron has no components API.
+
+--- a/src/index.ts
++++ b/src/index.ts
+@@ -2,7 +2,6 @@
+ import {
+   app,
+   BrowserWindow,
+-  components,
+   session,
+   shell,
+   ipcMain,
+@@ -102,37 +101,13 @@
+ if (!hasSingleInstanceLock) {
+   app.quit();
+ } else {
+-  // Workaround to allow for webpack support with widevine
+-  // https://github.com/castlabs/electron-releases/issues/116
+-  const widevine = components;
+-
+   // This method will be called when Electron has finished
+   // initialization and is ready to create browser windows.
+   // Some APIs can only be used after this event occurs.
+   app.whenReady().then(async () => {
+-    let hasWidevineError = false;
+-
+-    try {
+-      // Wait for widevine to load
+-      await widevine.whenReady();
+-      console.log("components ready:", components.status());
+-    } catch (e) {
+-      hasWidevineError = true;
+-      console.error("components failed to load:", JSON.stringify(e, null, 2));
+-    }
+-
+     window = createWindow();
+ 
+     spoofUserAgent();
+-
+-    if (hasWidevineError) {
+-      window.once("ready-to-show", () => {
+-        window.webContents.send(
+-          "ERROR",
+-          "Widevine DRM Error: Licensed music playback is disabled",
+-        );
+-      });
+-    }
+   });
+ 
+   app.on("second-instance", () => {

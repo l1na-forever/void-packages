@@ -1,0 +1,12 @@
+Package with the system Electron instead of downloading castlabs' build.
+
+--- a/forge.config.js
++++ b/forge.config.js
+@@ -6,6 +6,7 @@
+     out: "./out",
+     icon: "./src/assets/icon",
+     appBundleId: "com.kenku.fm",
++    electronZipDir: "./electron-zip",
+   },
+   makers: [
+     {

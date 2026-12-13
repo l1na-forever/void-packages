@@ -1,0 +1,77 @@
+# Template file for 'kenku-fm'
+pkgname=kenku-fm
+version=1.5.5
+revision=1
+_electronver=35
+archs="x86_64* aarch64*"
+hostmakedepends="nodejs yarn git python3 zip"
+makedepends="electron${_electronver}-devel"
+depends="electron${_electronver}"
+short_desc="Online tabletop audio sharing for Discord"
+maintainer="Lina <61861965+l1na-forever@users.noreply.github.com>"
+license="GPL-3.0-only"
+homepage="https://www.kenku.fm"
+changelog="https://github.com/owlbear-rodeo/kenku-fm/releases"
+distfiles="https://github.com/owlbear-rodeo/kenku-fm/archive/v${version}.tar.gz"
+checksum=f1b9a47f50b6f2cf80a1c8caae4d6fdbfb78f106a9fc1b0d80cd2a6153b4acd6
+nocross="electron-forge rebuilds native modules for the host"
+
+# native modules target the system electron
+export npm_config_nodedir=/usr/include/electron${_electronver}/node_headers
+# castlabs' electron is not used
+export ELECTRON_SKIP_BINARY_DOWNLOAD=1
+
+case "$XBPS_TARGET_MACHINE" in
+	x86_64*) _arch=x64 ;;
+	aarch64*) _arch=arm64 ;;
+esac
+
+pre_build() {
+	yarn install --frozen-lockfile --no-fund
+}
+
+do_build() {
+	local _zip
+
+	# packager gets the system Electron instead of castlabs' (no arm64 build);
+	# only resources/app is installed from its output
+	_zip="electron-v$(node -p 'require("electron/package.json").version')-linux-${_arch}.zip"
+	mkdir -p electron-zip
+	(cd /usr/lib/electron${_electronver} && zip -qr0 "${wrksrc}/electron-zip/${_zip}" .)
+
+	yarn run package --arch="${_arch}"
+}
+
+post_build() {
+	local _mods="out/Kenku FM-linux-${_arch}/resources/app/node_modules" _otherlibc=musl
+
+	# yarn v1 ignores the libc field
+	[ "$XBPS_TARGET_LIBC" = musl ] && _otherlibc=gnu
+	rm -r "${_mods}"/@snazzah/davey-linux-*-${_otherlibc}
+
+	# build leftovers; bin/ is a copy labeled with castlabs' ABI
+	rm -r "${_mods}"/nan "${_mods}"/zlib-sync/{bin,deps,src}
+	find "${_mods}"/zlib-sync/build -mindepth 1 ! -path '*/build/Release' \
+		! -name zlib_sync.node -prune -exec rm -r {} +
+	find "${_mods}" -type d -empty -delete
+}
+
+do_install() {
+	local size
+
+	vmkdir usr/lib/kenku-fm
+	vcopy "out/Kenku FM-linux-${_arch}/resources/app" usr/lib/kenku-fm
+
+	cat <<-EOF > kenku-fm
+	#!/bin/sh
+	exec electron${_electronver} /usr/lib/kenku-fm/app "\$@"
+	EOF
+	vbin kenku-fm
+
+	vinstall ${FILESDIR}/kenku-fm.desktop 644 usr/share/applications
+	for size in 16 24 32 48 64 128 256 512 1024; do
+		vinstall src/assets/icons/${size}x${size}.png 644 \
+			usr/share/icons/hicolor/${size}x${size}/apps kenku-fm.png
+	done
+	vinstall src/assets/icon.svg 644 usr/share/icons/hicolor/scalable/apps kenku-fm.svg
+}
